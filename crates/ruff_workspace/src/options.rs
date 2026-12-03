@@ -3268,12 +3268,13 @@ impl IsortOptions {
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct McCabeOptions {
-    /// The maximum McCabe complexity to allow before triggering `C901` errors.
+    /// The maximum complexity a function can have before `C901` flags it as too complex.
+    /// Functions within the maximum are still reported, with their complexity score.
     #[option(
         default = "10",
         value_type = "int",
         example = r#"
-            # Flag errors (`C901`) whenever the complexity level exceeds 5.
+            # Flag functions as too complex (`C901`) whenever their complexity exceeds 5.
             max-complexity = 5
         "#
     )]

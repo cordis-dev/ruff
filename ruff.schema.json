@@ -2709,7 +2709,7 @@
       "type": "object",
       "properties": {
         "max-complexity": {
-          "description": "The maximum McCabe complexity to allow before triggering `C901` errors.",
+          "description": "The maximum complexity a function can have before `C901` flags it as too complex.\nFunctions within the maximum are still reported, with their complexity score.",
           "type": [
             "integer",
             "null"

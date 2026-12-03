@@ -1,14 +1,14 @@
-# Complexity = 1
+# Complexity = 0
 def trivial():
     pass
 
 
-# Complexity = 1
+# Complexity = 0
 def expr_as_statement():
     0xF00D
 
 
-# Complexity = 1
+# Complexity = 0
 def sequential(n):
     k = n + 4
     s = k + n
@@ -25,7 +25,7 @@ def if_elif_else_dead_path(n):
         return "smaller than or equal to three"
 
 
-# Complexity = 3
+# Complexity = 4
 def nested_ifs():
     if n > 3:
         if n > 4:
@@ -36,7 +36,7 @@ def nested_ifs():
         return "smaller than or equal to three"
 
 
-# Complexity = 2
+# Complexity = 1
 def for_loop():
     for i in range(10):
         print(i)
@@ -58,7 +58,7 @@ def recursive(n):
         return n
 
 
-# Complexity = 3
+# Complexity = 0
 def nested_functions():
     def a():
         def b():
@@ -69,7 +69,7 @@ def nested_functions():
     a()
 
 
-# Complexity = 4
+# Complexity = 2
 def try_else():
     try:
         print(1)
@@ -81,7 +81,7 @@ def try_else():
         print(4)
 
 
-# Complexity = 3
+# Complexity = 0
 def nested_try_finally():
     try:
         try:
@@ -92,7 +92,7 @@ def nested_try_finally():
         print(3)
 
 
-# Complexity = 3
+# Complexity = 2
 async def foobar(a, b, c):
     await whatever(a, b, c)
     if await b:
@@ -103,12 +103,12 @@ async def foobar(a, b, c):
         pass
 
 
-# Complexity = 1
+# Complexity = 0
 def annotated_assign():
     x: Any = None
 
 
-# Complexity = 9
+# Complexity = 2
 class Class:
     def handle(self, *args, **options):
         if args:
@@ -136,3 +136,11 @@ class Class:
                 pass
 
         return ServiceProvider(Logger())
+
+
+# Complexity = 0
+# The diagnostic is reported at the function name, so a suppression comment
+# on the `def` line applies even though the function has a decorator.
+@decorator
+def decorated():  # noqa: C901
+    pass
