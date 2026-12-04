@@ -433,6 +433,18 @@ pub const INCOMPATIBLE_CODES: &[(Rule, Rule, &str); 2] = &[
     ),
 ];
 
+/// Rules whose diagnostics can't be hidden by `noqa` comments, `ruff: ignore` and `ruff: disable`
+/// comments, or `per-file-ignores`.
+///
+/// `complex-structure` (C901) reports the complexity of every function so that complexity can be
+/// tracked across a whole codebase; hiding any of its diagnostics would leave a gap in that record.
+pub(crate) const UNSUPPRESSIBLE_RULES: RuleSet = RuleSet::from_rule(Rule::ComplexStructure);
+
+/// Returns `true` if diagnostics of the lint named `name` can't be suppressed.
+pub(crate) fn is_unsuppressible(name: LintName) -> bool {
+    UNSUPPRESSIBLE_RULES.iter().any(|rule| rule.name() == name)
+}
+
 #[cfg(feature = "clap")]
 pub mod clap_completion {
     use clap::builder::{

@@ -72,7 +72,7 @@ use crate::package::PackageRoot;
 use crate::preview::{
     is_incorrect_dict_iterator_comprehension_enabled, is_undefined_export_in_dunder_init_enabled,
 };
-use crate::registry::{LintSource, Rule};
+use crate::registry::{LintSource, Rule, UNSUPPRESSIBLE_RULES};
 use crate::rules::flake8_bugbear::rules::ReturnInGenerator;
 use crate::rules::pyflakes::rules::{
     LateFutureImport, MultipleStarredExpressions, NonModuleLevelStarImport, ReturnOutsideFunction,
@@ -3634,7 +3634,8 @@ impl<'a> LintContext<'a> {
     /// Create a new collector for `path` with an empty collection of `Diagnostic`s.
     pub(crate) fn new(path: &'a Path, contents: &'a str, settings: &'a LinterSettings) -> Self {
         // Ignore diagnostics based on per-file-ignores.
-        let ignored = crate::fs::ignores_from_path(path, &settings.per_file_ignores);
+        let ignored = crate::fs::ignores_from_path(path, &settings.per_file_ignores)
+            .subtract(&UNSUPPRESSIBLE_RULES);
         let rules = settings.rules.clone().without(&ignored);
 
         Self {

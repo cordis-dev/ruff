@@ -22,7 +22,7 @@ use crate::Edit;
 use crate::Locator;
 use crate::fs::relativize_path;
 use crate::preview::is_human_readable_names_enabled;
-use crate::registry::Rule;
+use crate::registry::{Rule, is_unsuppressible};
 use crate::rule_redirects::get_redirect_target;
 use crate::settings::types::PreviewMode;
 use crate::suppression::{self, Suppressions};
@@ -980,6 +980,12 @@ fn find_suppression_comments<'a>(
             comments_by_line.push(None);
             continue;
         };
+
+        // A suppression comment would have no effect, so don't add one.
+        if is_unsuppressible(name) {
+            comments_by_line.push(None);
+            continue;
+        }
 
         if exemption.includes_name(name) {
             comments_by_line.push(None);
@@ -3121,6 +3127,37 @@ mod tests {
             pass
         ```
         "
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn add_noqa_skips_unsuppressible_rules() -> Result<()> {
+        let source = r"
+            def f():
+                try:
+                    pass
+                except:
+                    pass
+        ";
+        let source_kind = SourceKind::from_source_code(
+            dedent(source).trim().to_string(),
+            SourceType::Python(PySourceType::Python),
+        )?
+        .ok_or_else(|| anyhow!("test file should be Python"))?;
+        let settings = LinterSettings::for_rules([Rule::ComplexStructure, Rule::BareExcept]);
+
+        // Only E722 gets a comment: a `noqa: C901` comment would have no effect.
+        let (count, fixed) = add_suppressions(
+            Path::new("<filename>"),
+            &source_kind,
+            &settings,
+            SuppressionKind::Noqa,
+        );
+        assert_eq!(count, 1);
+        assert_eq!(
+            fixed,
+            "def f():\n    try:\n        pass\n    except:  # noqa: E722\n        pass"
         );
         Ok(())
     }

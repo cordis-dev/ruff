@@ -218,3 +218,13 @@ C901 `exception` has a complexity of 0 (max 0)
     |                 ^^^^^^^^^
 136 |                 pass
     |
+
+C901 `decorated` has a complexity of 0 (max 0)
+   --> C901.py:145:5
+    |
+143 | # `def` line has a `noqa` comment.
+144 | @decorator
+145 | def decorated():  # noqa: C901
+    |     ^^^^^^^^^
+146 |     pass
+    |

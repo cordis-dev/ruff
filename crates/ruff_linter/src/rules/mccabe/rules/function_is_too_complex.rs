@@ -17,6 +17,10 @@ use crate::checkers::ast::Checker;
 /// codebase. Functions within the maximum are reported with their score
 /// instead of being flagged as too complex.
 ///
+/// To keep that record complete, this rule's diagnostics can't be suppressed:
+/// `noqa` comments, `ruff: noqa`, `ruff: ignore` and `ruff: disable` comments,
+/// and `lint.per-file-ignores` have no effect on them.
+///
 /// ## Why is this bad?
 /// The complexity of a function measures how many distinct paths a reader has
 /// to follow to understand it. A function starts at a complexity of 0, and each

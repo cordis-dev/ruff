@@ -12,7 +12,7 @@ use crate::fix::edits::delete_comment;
 use crate::noqa::{
     Code, Directive, FileExemption, FileNoqaDirectives, NoqaDirectives, NoqaMapping,
 };
-use crate::registry::Rule;
+use crate::registry::{Rule, is_unsuppressible};
 use crate::rule_redirects::get_redirect_target;
 use crate::rules::pygrep_hooks;
 use crate::rules::ruff;
@@ -62,7 +62,7 @@ pub(crate) fn check_noqa(
             continue;
         };
 
-        if name == Rule::BlanketNOQA.name() {
+        if name == Rule::BlanketNOQA.name() || is_unsuppressible(name) {
             continue;
         }
 
@@ -184,8 +184,15 @@ pub(crate) fn check_noqa(
                             }
 
                             let is_code_used = if is_file_level {
+                                // A file-level directive counts as used if the file has a
+                                // diagnostic it suppressed, so diagnostics that can't be
+                                // suppressed don't count.
                                 context.iter().any(|diag| {
                                     diag.secondary_code().is_some_and(|noqa| *noqa == code)
+                                        && diag
+                                            .id()
+                                            .as_lint()
+                                            .is_some_and(|name| !is_unsuppressible(name))
                                 })
                             } else {
                                 matches.iter().any(|rule| {

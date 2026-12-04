@@ -139,8 +139,8 @@ class Class:
 
 
 # Complexity = 0
-# The diagnostic is reported at the function name, so a suppression comment
-# on the `def` line applies even though the function has a decorator.
+# C901 can't be suppressed, so this function is reported even though its
+# `def` line has a `noqa` comment.
 @decorator
 def decorated():  # noqa: C901
     pass
