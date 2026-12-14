@@ -316,6 +316,8 @@ pub(crate) fn check_static_class_definitions<'db>(
     let expanded_base_entries =
         expanded_class_base_entries(db, class.known(db), class_node, class_definition);
     let check_explicit_base_variance = context.is_lint_enabled(&INVALID_GENERIC_CLASS);
+    let check_ordered_dataclass_bases = !expanded_base_entries.is_empty()
+        && context.is_lint_enabled(&SUBCLASS_OF_DATACLASS_WITH_ORDER);
     for (i, entry) in expanded_base_entries.iter().enumerate() {
         let source_node = entry.source_node();
         let base_class = entry.ty();
@@ -486,7 +488,7 @@ pub(crate) fn check_static_class_definitions<'db>(
             ));
         }
 
-        if let Some((base_class_literal, _)) = base_class.static_class_literal(db)
+        if let Some(base_class_literal) = base_class.static_class_literal(db)
             && let (Some(base_is_frozen), Some(class_is_frozen)) = (
                 base_class_literal.is_frozen_dataclass(db),
                 class.is_frozen_dataclass(db),
@@ -503,7 +505,9 @@ pub(crate) fn check_static_class_definitions<'db>(
             );
         }
 
-        if let Some(ordered_base_class) = ordered_dataclass_base_class(db, base_class) {
+        if check_ordered_dataclass_bases
+            && let Some(ordered_base_class) = ordered_dataclass_base_class(db, base_class)
+        {
             // Suppress the diagnostic if the child class manually overrides all comparison
             // methods, since the user has explicitly fixed the LSP violation.
             if !class.has_own_comparison_methods(db)
@@ -635,7 +639,7 @@ pub(crate) fn check_static_class_definitions<'db>(
     }
 
     // Check that `@total_ordering` has a valid ordering method in the MRO
-    if class.total_ordering(db) && !class.has_ordering_method_in_mro(db, None) {
+    if class.total_ordering(db) && !class.has_ordering_method_in_mro(db) {
         // Find the `@total_ordering` decorator to report the diagnostic at its location
         if let Some(decorator) = class_node.decorator_list.iter().find(|decorator| {
             file_expression_type(&decorator.expression)
@@ -1259,7 +1263,7 @@ fn has_inherited_dataclass_field_order_violation<'db>(
         .iter_mro(db, None)
         .skip(1)
         .filter_map(ClassBase::into_class)
-        .filter_map(|ancestor| ancestor.static_class_literal(db))
+        .filter_map(|ancestor| ancestor.static_class_literal_and_specialization(db))
         .any(|(ancestor, specialization)| {
             let Some(field_policy @ CodeGeneratorKind::DataclassLike(_)) =
                 CodeGeneratorKind::from_class(db, ancestor.into())
@@ -1297,7 +1301,7 @@ fn metaclass_namespace_members<'db>(
     for metaclass in metaclass
         .iter_mro(db)
         .filter_map(ClassBase::into_class)
-        .filter_map(|class| class.static_class_literal(db).map(|(literal, _)| literal))
+        .filter_map(|class| class.static_class_literal(db))
     {
         let body_scope = metaclass.body_scope(db);
         let metaclass_index = semantic_index(db, body_scope.program_file(db));
@@ -1452,7 +1456,7 @@ fn ordered_dataclass_base_class<'db>(
     base_class: ClassType<'db>,
 ) -> Option<ClassType<'db>> {
     for ancestor in base_class.iter_mro(db).filter_map(ClassBase::into_class) {
-        let Some((ancestor_literal, _)) = ancestor.static_class_literal(db) else {
+        let Some(ancestor_literal) = ancestor.static_class_literal(db) else {
             continue;
         };
 

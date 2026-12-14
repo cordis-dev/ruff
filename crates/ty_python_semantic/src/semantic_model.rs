@@ -21,7 +21,7 @@ use crate::place::implicit_globals::all_implicit_module_globals;
 use crate::place::{builtins_module_scope, implicit_builtins_symbol_scope};
 use crate::place_load::{PlaceLoadMode, PlaceLoadResolver};
 use crate::types::ide_support::{ImportAliasResolution, definition_for_name};
-use crate::types::list_members::{all_members, all_reachable_members};
+use crate::types::list_members::{MemberNames, all_members, reachable_members};
 use crate::types::{
     CycleDetector, ProgramEnvironment, SpecialFormType, Type, TypeQualifiers, binding_type,
     infer_complete_scope_types, infer_definition_types, inferred_declaration,
@@ -128,14 +128,11 @@ impl<'db> SemanticModel<'db> {
             .is_some_and(|scope| Some(scope) == builtins_module_scope(self.db, &env))
     }
 
-    /// Returns a map from symbol name to that symbol's
-    /// type and definition site (if available).
-    ///
-    /// The symbols are the symbols in scope at the given
-    /// AST node.
+    /// Returns the type and definition site of each requested name visible at `node`.
     pub(crate) fn members_in_scope_at(
         &self,
         node: ast::AnyNodeRef<'_>,
+        names: MemberNames<'_>,
     ) -> FxHashMap<Name, MemberDefinition<'db>> {
         let db = self.db;
         let mut members = FxHashMap::default();
@@ -150,9 +147,8 @@ impl<'db> SemanticModel<'db> {
             .into_iter()
             .rev()
         {
-            for memberdef in
-                all_reachable_members(db, file_scope.to_scope_id(self.db, program_file))
-            {
+            let scope_id = file_scope.to_scope_id(db, program_file);
+            for memberdef in reachable_members(db, scope_id, names) {
                 members.insert(
                     memberdef.member.name,
                     MemberDefinition {
@@ -312,16 +308,15 @@ impl<'db> SemanticModel<'db> {
         };
         let mut completions = vec![];
         for (file_scope, _) in index.ancestor_scopes(file_scope) {
-            completions.extend(
-                all_reachable_members(db, file_scope.to_scope_id(self.db, program_file)).map(
-                    |memberdef| Completion {
-                        name: CompactString::new(memberdef.member.name),
-                        ty: Some(memberdef.member.ty),
-                        builtin: false,
-                        is_type_check_only: memberdef.member.is_type_check_only,
-                    },
-                ),
-            );
+            let scope_id = file_scope.to_scope_id(db, program_file);
+            completions.extend(reachable_members(db, scope_id, MemberNames::All).map(
+                |memberdef| Completion {
+                    name: CompactString::new(memberdef.member.name),
+                    ty: Some(memberdef.member.ty),
+                    builtin: false,
+                    is_type_check_only: memberdef.member.is_type_check_only,
+                },
+            ));
         }
 
         // Add implicit module globals (like `__file__`, `__name__`, etc.) with their
@@ -1027,6 +1022,7 @@ macro_rules! impl_expression_has_type {
     };
 }
 
+impl_expression_has_type!(ast::Expr);
 impl_expression_has_type!(ast::ExprBoolOp);
 impl_expression_has_type!(ast::ExprNamed);
 impl_expression_has_type!(ast::ExprBinOp);
@@ -1060,46 +1056,6 @@ impl_expression_has_type!(ast::ExprList);
 impl_expression_has_type!(ast::ExprTuple);
 impl_expression_has_type!(ast::ExprSlice);
 impl_expression_has_type!(ast::ExprIpyEscapeCommand);
-
-impl HasType for ast::Expr {
-    fn inferred_type<'db>(&self, model: &SemanticModel<'db>) -> Option<Type<'db>> {
-        match self {
-            Expr::BoolOp(inner) => inner.inferred_type(model),
-            Expr::Named(inner) => inner.inferred_type(model),
-            Expr::BinOp(inner) => inner.inferred_type(model),
-            Expr::UnaryOp(inner) => inner.inferred_type(model),
-            Expr::Lambda(inner) => inner.inferred_type(model),
-            Expr::If(inner) => inner.inferred_type(model),
-            Expr::Dict(inner) => inner.inferred_type(model),
-            Expr::Set(inner) => inner.inferred_type(model),
-            Expr::ListComp(inner) => inner.inferred_type(model),
-            Expr::SetComp(inner) => inner.inferred_type(model),
-            Expr::DictComp(inner) => inner.inferred_type(model),
-            Expr::Generator(inner) => inner.inferred_type(model),
-            Expr::Await(inner) => inner.inferred_type(model),
-            Expr::Yield(inner) => inner.inferred_type(model),
-            Expr::YieldFrom(inner) => inner.inferred_type(model),
-            Expr::Compare(inner) => inner.inferred_type(model),
-            Expr::Call(inner) => inner.inferred_type(model),
-            Expr::FString(inner) => inner.inferred_type(model),
-            Expr::TString(inner) => inner.inferred_type(model),
-            Expr::StringLiteral(inner) => inner.inferred_type(model),
-            Expr::BytesLiteral(inner) => inner.inferred_type(model),
-            Expr::NumberLiteral(inner) => inner.inferred_type(model),
-            Expr::BooleanLiteral(inner) => inner.inferred_type(model),
-            Expr::NoneLiteral(inner) => inner.inferred_type(model),
-            Expr::EllipsisLiteral(inner) => inner.inferred_type(model),
-            Expr::Attribute(inner) => inner.inferred_type(model),
-            Expr::Subscript(inner) => inner.inferred_type(model),
-            Expr::Starred(inner) => inner.inferred_type(model),
-            Expr::Name(inner) => inner.inferred_type(model),
-            Expr::List(inner) => inner.inferred_type(model),
-            Expr::Tuple(inner) => inner.inferred_type(model),
-            Expr::Slice(inner) => inner.inferred_type(model),
-            Expr::IpyEscapeCommand(inner) => inner.inferred_type(model),
-        }
-    }
-}
 
 macro_rules! impl_binding_has_ty_def {
     ($ty: ty) => {

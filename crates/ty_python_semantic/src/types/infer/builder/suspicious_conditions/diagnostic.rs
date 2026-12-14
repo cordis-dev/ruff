@@ -1447,7 +1447,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             .map_or_default(|(_, ending)| ending)
             .as_str();
 
-        let mut end = logical_line_end(&source, self.module().tokens(), clause.end());
+        let mut end = logical_line_end(&source, self.module().tokens(db), clause.end());
 
         // Keep trailing body comments with the `elif`, including those after a nested statement.
         for line in UniversalNewlineIterator::with_offset(&source[usize::from(end)..], end) {
@@ -1515,7 +1515,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         };
 
         candidates.into_iter().flatten().find_map(|candidate| {
-            let name = candidate.as_name_expr()?;
+            let name = candidate.as_name_expr().filter(|name| name.ctx.is_load())?;
             let ty = self.expression_type(candidate);
             if ty.is_never()
                 || !self
@@ -1576,7 +1576,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
     ) -> Option<Fix> {
         let first_statement = clause.body.first()?;
         let source = source_text(self.db(), self.file());
-        let tokens = self.module().tokens();
+        let tokens = self.module().tokens(self.db());
         let first_statement_line_start = source.line_start(first_statement.start());
 
         if first_statement_line_start < logical_line_end(&source, tokens, clause.start()) {

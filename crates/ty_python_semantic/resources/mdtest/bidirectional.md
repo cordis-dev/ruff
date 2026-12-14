@@ -604,6 +604,32 @@ x3: list[A] | str = [reveal_type({"value": 1})]  # revealed: A
 reveal_type(x3)  # revealed: list[A]
 ```
 
+If no specialization fits, removing `None` can still leave a single list type to guide element
+inference. With two list types, neither supplies a preferred type for `default()`.
+
+```py
+def default[T]() -> T:
+    raise NotImplementedError
+
+# error: [invalid-assignment]
+single: list[int] | None = [1, "x", reveal_type(default())]  # revealed: int
+
+# error: [invalid-assignment]
+mixed: list[int] | list[str] | None = [1, "x", reveal_type(default())]  # revealed: Unknown
+```
+
+Even if multiple dictionary specializations remain, an unpacked mapping receives the union with
+unrelated members removed.
+
+```py
+# error: [invalid-assignment]
+merged: dict[int, int] | dict[str, str] | None = {
+    1: 1,
+    "a": "b",
+    **reveal_type(default()),  # revealed: dict[int, int] | dict[str, str]
+}
+```
+
 When a literal instead produces multiple valid specializations, diagnostics fall back to the types
 inferred without type context.
 
@@ -2490,6 +2516,126 @@ x2: tuple[list[str] | list[int]] = wrap_tuple((
 ))
 ```
 
+## Copying a union of tagged dictionaries
+
+Each copy preserves the receiver's required tag. Trying either expected variant alone cannot narrow
+the return type of the whole call.
+
+```py
+from typing import Literal, TypedDict
+
+class First(TypedDict):
+    kind: Literal["a"]
+
+class Second(TypedDict):
+    kind: Literal["b"]
+
+def _(value: First | Second) -> First | Second:
+    return value.copy()
+
+def _(value: First | Second) -> First | None:
+    result: First | Second = value.copy()
+    reveal_type(result)  # revealed: First | Second
+    return value.copy()  # error: [invalid-explicit-return]
+```
+
+A mixed return may absorb a conflicting variant through an intersection. Here an intermediate
+gradual tag allows the subtype to declare a different tag.
+
+```py
+from typing import Any
+from ty_extensions import Intersection, Not
+
+class Extra(TypedDict):
+    kind: Literal["b"]
+    spare: int
+
+class Middle(First):
+    kind: Any
+
+class Derived(Middle):
+    kind: Literal["b"]
+
+class Other(TypedDict):
+    spare: str
+
+class Concrete:
+    def copy(self) -> Intersection[Derived, Not[Other]]:
+        raise NotImplementedError
+
+class Generic:
+    def copy[T](self) -> T:
+        raise NotImplementedError
+
+def _(value: Extra | Concrete | Generic):
+    result: First | str
+    result = value.copy()
+    reveal_type(result)  # revealed: First
+```
+
+## Narrowing a call to a union of generic functions
+
+`pick` can return either argument. When they have unrelated types, each possible return rules out
+narrowing the whole call to the other type.
+
+```py
+def first[T](x: T, y: object) -> T:
+    return x
+
+def second[T](x: object, y: T) -> T:
+    return y
+
+def _(pick_first: bool, x: int, y: str) -> int | None:
+    pick = first if pick_first else second
+    result: int | str | None
+    result = pick(x, y)
+    reveal_type(result)  # revealed: int | str
+    return pick(x, y)  # error: [invalid-explicit-return]
+```
+
+The expected result of `second` also determines the type of `make()`. Trying `str` gives a combined
+result of `int | str`, and trying `int` gives `int`. In an annotated assignment, the wider result
+from the `str` attempt prompts a retry with the full union.
+
+```py
+def make[T]() -> T:
+    raise NotImplementedError
+
+def _(pick_first: bool, x: int):
+    pick = first if pick_first else second
+    result: str | int
+    result = pick(x, make())
+    reveal_type(result)  # revealed: int
+
+    annotated: str | int = pick(x, make())
+    reveal_type(annotated)  # revealed: str | int
+```
+
+Combining the return types can remove a subtype before ty checks the result against a protocol.
+`Child` has a `str` field that fails the `HasInt` check. When the union also contains `Parent`,
+`Child` is redundant, and `Parent` satisfies the protocol through its `Any` field.
+
+```py
+from typing import Any, Protocol
+
+class Parent:
+    value: Any
+
+class Child(Parent):
+    value: str
+
+class HasInt(Protocol):
+    value: int
+
+def with_parent[T](x: object, y: Parent) -> Parent | T:
+    return y
+
+def _(pick_first: bool, child: Child, parent: Parent):
+    pick = first if pick_first else with_parent
+    result: HasInt | bytes
+    result = reveal_type(pick(child, parent))  # revealed: Parent | HasInt
+```
+
 ## Narrowing generic calls with gradual types
 
 When inferring a generic call with gradual arguments, we avoid inferring overly narrow results that
@@ -4056,9 +4202,13 @@ def takes_list_int(x: list[int]): ...
 
 x3 = []
 takes_list_int(x3)
-# TODO: This should reveal `list[int]`, but we do not currently record
-# argument constraints for arbitrary function calls.
+# TODO: A standalone call should constrain the initializer just like the call in `return` below.
 reveal_type(x3)  # revealed: list[Unknown]
+
+def _():
+    xs = []
+    reveal_type(xs)  # revealed: list[int]
+    return takes_list_int(xs)
 ```
 
 ```py

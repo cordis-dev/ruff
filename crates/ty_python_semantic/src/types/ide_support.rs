@@ -15,6 +15,7 @@ use crate::types::{
     PropertyAccessorRole, Type, TypeContext, TypeVarBoundOrConstraints, binding_type,
 };
 use crate::{Db, HasDefinition, HasType, ProgramEnvironment, SemanticModel};
+use itertools::Either;
 use ruff_db::files::FileRange;
 use ruff_db::parsed::parsed_module;
 use ruff_db::source::source_text;
@@ -44,9 +45,7 @@ pub fn inlay_hint_return_type<'db>(
     model: &SemanticModel<'db>,
     function: &ast::StmtFunctionDef,
 ) -> Option<Type<'db>> {
-    // TODO: Remove the async check once return-type inference supports async functions,
-    // using the awaited return type for the hint instead of the coroutine type.
-    if function.returns.is_some() || function.is_async {
+    if function.returns.is_some() {
         return None;
     }
     let db = model.db();
@@ -56,7 +55,15 @@ pub fn inlay_hint_return_type<'db>(
     let [overload] = signature.overloads.as_slice() else {
         return None;
     };
-    (!overload.return_ty.is_unknown()).then_some(overload.return_ty)
+    let ty = if function.is_async {
+        overload.return_ty.coroutine_return_type(db)?
+    } else {
+        overload.return_ty
+    };
+    if ty.is_unknown() {
+        return None;
+    }
+    Some(ty)
 }
 
 /// Get the primary definition kind for a name expression within a specific file.
@@ -471,7 +478,7 @@ fn class_implementations_for_file<'db>(
 ) -> Vec<ResolvedDefinition<'db>> {
     let mut definitions = Vec::new();
 
-    for candidate in reachable_class_literals_in_file(db, file) {
+    for &candidate in reachable_class_literals_in_file(db, file) {
         if roots.contains(&candidate) || !class_mro_intersects(db, candidate, roots) {
             continue;
         }
@@ -509,7 +516,7 @@ fn member_implementations_for_file<'db>(
 ) -> Vec<ResolvedDefinition<'db>> {
     let mut definitions = Vec::new();
 
-    for candidate in reachable_class_literals_in_file(db, file) {
+    for &candidate in reachable_class_literals_in_file(db, file) {
         // The implementations selected for the roots were collected during finder preparation.
         if roots.contains(&candidate) {
             continue;
@@ -926,26 +933,20 @@ pub fn definitions_for_imported_symbol<'db>(
     )
 }
 
-/// Returns the definition and overload co-definitions for a function declaration.
-///
-/// For overloaded functions this includes sibling overload declarations and the
-/// implementation, if present.
-pub fn definitions_and_overloads_for_function<'db>(
+/// Return the definitions of a function declaration, newest first. Walking back
+/// through preceding overloads lets reference searches stop at a known prefix.
+pub fn function_definitions_rev<'db>(
     model: &SemanticModel<'db>,
     function: &ast::StmtFunctionDef,
-) -> Vec<ResolvedDefinition<'db>> {
+) -> impl Iterator<Item = Definition<'db>> + 'db {
     let db = model.db();
     if let Some(function_type) = function
         .inferred_type(model)
         .and_then(Type::as_function_literal)
     {
-        function_type
-            .iter_overloads_and_implementation(db)
-            .filter_map(|overload| overload.signature(db).definition())
-            .map(ResolvedDefinition::Definition)
-            .collect()
+        Either::Left(function_type.literal(db).declarations_rev(db))
     } else {
-        vec![ResolvedDefinition::Definition(function.definition(model))]
+        Either::Right(std::iter::once(function.definition(model)))
     }
 }
 
@@ -1167,10 +1168,9 @@ pub fn call_signature_details<'db>(
 
         // Run type checking to resolve TypeVar bindings from argument types.
         // For example, calling `dict[str, int].get("a")` resolves the `_KT`
-        // TypeVar to `str`. We ignore errors since we still want signature
-        // details even if the call has type errors.
+        // TypeVar to `str`. Even calls with type errors provide signature details.
         let constraints = ConstraintSetBuilder::new();
-        let _ = bindings.check_types_impl(
+        bindings.check_types_impl(
             db,
             env,
             &constraints,
@@ -1987,7 +1987,7 @@ fn direct_subtypes<'db>(
         // guard through class search and range collection, which can also load this file's AST.
         let _ast_guard =
             parsed_module(db, program_file.python_file(db)).load_then_clear_on_drop(db);
-        for class_ty in reachable_class_literals_in_file(db, program_file) {
+        for &class_ty in reachable_class_literals_in_file(db, program_file) {
             let bases = class_ty.explicit_bases(db);
             let is_subtype = if target_is_object
                 && bases.is_empty()
@@ -2009,10 +2009,11 @@ fn direct_subtypes<'db>(
 }
 
 /// Enumerates the reachable class definitions in `file`.
+#[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
 fn reachable_class_literals_in_file<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
-) -> Vec<ClassLiteral<'db>> {
+) -> Box<[ClassLiteral<'db>]> {
     let env = ProgramEnvironment::from_file(file);
     let index = semantic_index(db, file);
     let parsed = parsed_module(db, file.python_file(db)).load(db);
@@ -2042,7 +2043,7 @@ fn reachable_class_literals_in_file<'db>(
         }
     }
 
-    classes
+    classes.into_boxed_slice()
 }
 
 /// Extract a `ClassLiteral` from a `Type`, handling various type forms.

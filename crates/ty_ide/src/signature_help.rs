@@ -86,7 +86,7 @@ pub fn signature_help<'db>(
     let source = source_text(db, python_file.file(db));
 
     // Get the call expression at the given position.
-    let (call_expr, current_arg_index) = get_call_expr(&parsed, &source, offset)?;
+    let (call_expr, current_arg_index) = get_call_expr(db, &parsed, &source, offset)?;
 
     let model = SemanticModel::new(db, file);
 
@@ -118,6 +118,7 @@ pub fn signature_help<'db>(
 /// Returns the innermost call expression that contains the specified offset
 /// and the index of the argument that the offset maps to.
 fn get_call_expr<'ast>(
+    db: &dyn Db,
     parsed: &'ast ruff_db::parsed::ParsedModuleRef,
     source: &str,
     offset: TextSize,
@@ -130,7 +131,7 @@ fn get_call_expr<'ast>(
 
     // Find the token under the cursor and use its offset to find the node
     let token = parsed
-        .tokens()
+        .tokens(db)
         .at_offset(token_offset)
         .max_by_key(|token| match token.kind() {
             TokenKind::Identifier
@@ -138,8 +139,11 @@ fn get_call_expr<'ast>(
             | TokenKind::Complex
             | TokenKind::Float
             | TokenKind::Int => 1,
-            // Prefer the real token immediately before an empty recovery token at EOF.
-            TokenKind::Unknown => -1,
+            // An incomplete call can end just before a newline or comment.
+            // Prefer the preceding token so the lookup stays inside the call.
+            TokenKind::Newline | TokenKind::NonLogicalNewline | TokenKind::Comment => -1,
+            // At EOF, even a newline should win over an empty recovery token.
+            TokenKind::Unknown => -2,
             _ => 0,
         })?;
 
@@ -1476,6 +1480,120 @@ def ab(a: int, *, c: int):
 
         let result = test.signature_help().expect("Should have signature help");
         assert_eq!(result.signatures[0].active_parameter, Some(1));
+    }
+
+    #[test]
+    fn signature_help_after_opening_paren_before_next_statement() {
+        let test = cursor_test(
+            r#"
+            def func(first: int, second: str) -> None: ...
+
+            func(<CURSOR>
+            if True: pass
+            "#,
+        );
+
+        assert_snapshot!(test.signature_help_render(), @"
+
+        ============== active signature =============
+        (first: int, second: str) -> None
+        ---------------------------------------------
+
+        -------------- active parameter -------------
+        first: int
+        ---------------------------------------------
+        ");
+    }
+
+    #[test]
+    fn signature_help_after_comma_before_next_statement() {
+        let test = cursor_test(
+            r#"
+            def func(first: int, second: str) -> None: ...
+
+            func(1,<CURSOR>
+            if True: pass
+            "#,
+        );
+
+        assert_snapshot!(test.signature_help_render(), @"
+
+        ============== active signature =============
+        (first: int, second: str) -> None
+        ---------------------------------------------
+
+        -------------- active parameter -------------
+        second: str
+        ---------------------------------------------
+        ");
+    }
+
+    #[test]
+    fn signature_help_after_comma_before_comment() {
+        let test = cursor_test(
+            r#"
+            def func(first: int, second: str) -> None: ...
+
+            func(1,<CURSOR># comment
+            if True: pass
+            "#,
+        );
+
+        assert_snapshot!(test.signature_help_render(), @"
+
+        ============== active signature =============
+        (first: int, second: str) -> None
+        ---------------------------------------------
+
+        -------------- active parameter -------------
+        second: str
+        ---------------------------------------------
+        ");
+    }
+
+    #[test]
+    fn signature_help_in_nested_call_before_next_statement() {
+        let test = cursor_test(
+            r#"
+            def func(first: int, second: str) -> None: ...
+
+            print(func(1,<CURSOR>
+            if True: pass
+            "#,
+        );
+
+        assert_snapshot!(test.signature_help_render(), @"
+
+        ============== active signature =============
+        (first: int, second: str) -> None
+        ---------------------------------------------
+
+        -------------- active parameter -------------
+        second: str
+        ---------------------------------------------
+        ");
+    }
+
+    #[test]
+    fn signature_help_after_newline_at_end_of_file() {
+        let test = cursor_test(
+            r#"
+            def func(first: int, second: str) -> None: ...
+
+            func(
+            <CURSOR>"#,
+        );
+
+        assert_snapshot!(test.signature_help_render(), @"
+
+        ============== active signature =============
+        (first: int, second: str) -> None
+        ---------------------------------------------
+
+        -------------- active parameter -------------
+        first: int
+        ---------------------------------------------
+        ");
     }
 
     #[test]

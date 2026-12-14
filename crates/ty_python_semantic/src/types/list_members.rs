@@ -7,7 +7,7 @@
 
 use std::cmp::Ordering;
 
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use ruff_python_ast::name::Name;
 use rustc_hash::FxHashSet;
 
@@ -84,19 +84,38 @@ pub(crate) fn all_end_of_scope_members<'db>(
         ))
 }
 
-/// Iterate over all declarations and bindings that are reachable anywhere
-/// in the given scope.
-pub(crate) fn all_reachable_members<'db>(
+/// Which names to resolve in a scope.
+#[derive(Clone, Copy)]
+pub(crate) enum MemberNames<'a> {
+    All,
+    Only(&'a [&'a str]),
+}
+
+/// Iterate over declarations and bindings for the requested names that are
+/// reachable anywhere in the given scope.
+pub(crate) fn reachable_members<'db>(
     db: &'db dyn Db,
     scope_id: ScopeId<'db>,
-) -> impl Iterator<Item = MemberWithDefinition<'db>> + 'db {
+    names: MemberNames<'_>,
+) -> impl Iterator<Item = MemberWithDefinition<'db>> {
     let env = ProgramEnvironment::from_scope(scope_id);
 
     let use_def_map = use_def_map(db, scope_id);
     let table = place_table(db, scope_id);
 
-    use_def_map
-        .all_reachable_symbols()
+    let symbols = match names {
+        MemberNames::Only(names) => Either::Left(names.iter().filter_map(move |name| {
+            let id = table.symbol_id(name)?;
+            Some((
+                id,
+                use_def_map.reachable_symbol_declarations(id),
+                use_def_map.reachable_symbol_bindings(id),
+            ))
+        })),
+        MemberNames::All => Either::Right(use_def_map.all_reachable_symbols()),
+    };
+
+    symbols
         .flat_map(move |(symbol_id, declarations, bindings)| {
             let symbol = table.symbol(symbol_id);
 
@@ -272,7 +291,7 @@ impl<'db> MemberCollector<'_, 'db> {
                     self.extend_with_type(KnownClass::Type.to_instance(db, env));
                 }
                 SubclassOfInner::Protocol(protocol) => {
-                    if let Some((class_literal, _)) = protocol
+                    if let Some(class_literal) = protocol
                         .class_origin(db)
                         .and_then(|origin| origin.static_class_literal(db))
                     {
@@ -285,7 +304,7 @@ impl<'db> MemberCollector<'_, 'db> {
                 }
                 _ => {
                     if let Some(class_type) = subclass_of_type.subclass_of().into_class(db, env)
-                        && let Some((class_literal, _)) = class_type.static_class_literal(db)
+                        && let Some(class_literal) = class_type.static_class_literal(db)
                     {
                         let static_class = ClassLiteral::Static(class_literal);
                         self.extend_with_class_members(static_class);
@@ -356,7 +375,7 @@ impl<'db> MemberCollector<'_, 'db> {
                 }
                 Type::SubclassOf(subclass_of) => {
                     if let Some(class) = subclass_of.subclass_of().into_class(db, env)
-                        && let Some((class_literal, _)) = class.static_class_literal(db)
+                        && let Some(class_literal) = class.static_class_literal(db)
                     {
                         self.extend_with_class_members(ClassLiteral::Static(class_literal));
                     }
@@ -486,7 +505,7 @@ impl<'db> MemberCollector<'_, 'db> {
         for parent in class_literal
             .iter_mro(db)
             .filter_map(ClassBase::into_class)
-            .filter_map(|class| class.static_class_literal(db).map(|(lit, _)| lit))
+            .filter_map(|class| class.static_class_literal(db))
         {
             self.extend_with_slot_members(parent);
 
@@ -623,10 +642,13 @@ pub struct MemberWithDefinition<'db> {
 /// now. Moreover, it is convenient to be able to sort collections of
 /// members, and a [`Type`] currently (as of 2025-07-09) has no way to do
 /// ordered comparisons.
+///
+/// The `name` and `ty` fields are deliberately public so that third-party
+/// users of this crate can read the members returned by [`all_members`].
 #[derive(Clone, Debug)]
 pub struct Member<'db> {
-    pub(crate) name: Name,
-    pub(crate) ty: Type<'db>,
+    pub name: Name,
+    pub ty: Type<'db>,
     /// Whether this member is known to exist only during type checking.
     pub(crate) is_type_check_only: bool,
 }
@@ -831,7 +853,10 @@ pub(super) fn extract_underlying_functions<'db>(
 
 /// List all members of a given type: anything that would be valid when accessed
 /// as an attribute on an object of the given type.
-pub(crate) fn all_members<'db>(
+///
+/// This function is deliberately public so that third-party users of this crate
+/// can call it.
+pub fn all_members<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     ty: Type<'db>,

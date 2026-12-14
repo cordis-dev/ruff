@@ -42,7 +42,7 @@ pub enum ImportAliasResolution {
 /// This enum helps distinguish between cases where an import resolves to:
 /// - A specific definition within a module (e.g., `from os import path` -> definition of `path`)
 /// - A specific range within a file, sometimes an empty range at the top of the file
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ResolvedDefinition<'db> {
     /// The import resolved to a specific definition within a module
     Definition(Definition<'db>),
@@ -344,9 +344,7 @@ pub(crate) fn definitions_for_attribute<'db>(
             SubclassOfInner::Protocol(protocol) => protocol.class_origin(db).map(|origin| *origin),
             subclass_of => subclass_of.into_class(db, env),
         }?;
-        class
-            .static_class_literal(db)
-            .map(|(literal, _)| ClassLiteral::Static(literal))
+        class.static_class_literal(db).map(ClassLiteral::Static)
     };
 
     let tys = match lhs_ty {
@@ -455,7 +453,7 @@ fn definitions_for_attribute_in_class_hierarchy<'db>(
     'scopes: for ancestor in class_literal
         .iter_mro(db)
         .filter_map(ClassBase::into_class)
-        .filter_map(|cls: ClassType<'db>| cls.static_class_literal(db).map(|(lit, _)| lit))
+        .filter_map(|cls: ClassType<'db>| cls.static_class_literal(db))
     {
         let class_scope = ancestor.body_scope(db);
         let class_place_table = ty_python_core::place_table(db, class_scope);

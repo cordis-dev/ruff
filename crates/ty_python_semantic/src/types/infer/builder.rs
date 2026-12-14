@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, LazyCell, OnceCell, RefCell};
 use std::collections::{HashSet, hash_map};
 use std::convert::Infallible;
+use std::ops::ControlFlow;
 use std::rc::Rc;
 
 use compact_str::CompactString;
@@ -29,10 +30,10 @@ use ty_python_core::statement::StatementInner;
 
 use super::{
     CollectionUseConstraints, DeferredAndUndecorated, DefinitionInference,
-    DefinitionInferenceExtra, DefinitionTypes, ExpressionInference, ExpressionInferenceExtra,
-    FrozenMap, FrozenSet, FrozenValueMap, FunctionDecoratorInference, InferenceRegion,
-    OtherDefinitionInferenceExtra, ScopeInference, ScopeInferenceExtra, infer_deferred_types,
-    infer_definition_types, infer_expression_types, infer_unpack_types,
+    DefinitionInferenceExtra, DefinitionTypes, ExpectedTypeUse, ExpressionInference,
+    ExpressionInferenceExtra, FrozenMap, FrozenSet, FrozenValueMap, FunctionDecoratorInference,
+    InferenceRegion, OtherDefinitionInferenceExtra, ScopeInference, ScopeInferenceExtra,
+    infer_deferred_types, infer_definition_types, infer_expression_types, infer_unpack_types,
 };
 use crate::diagnostic::format_enumeration;
 use crate::place::{
@@ -52,11 +53,12 @@ use crate::types::abstract_methods::{AbstractMethods, decorator_preserves_concre
 use crate::types::add_inferred_python_version_hint_to_diagnostic;
 use crate::types::annotation_target::{is_valid_annotation_target, receiver_method_scope};
 use crate::types::attribute_write::{
-    AssignmentAttributeMembers, assignment_attribute_members, nested_class_instance_override,
+    AssignmentAttributeMembers, assignment_attribute_members, assignment_descriptor_type,
+    nested_class_instance_override,
 };
 use crate::types::call::bind::{
-    ArgumentContextCache, ArgumentTypeContext, CallableDescription, CheckTypesMode, OverloadSet,
-    inferable_typevar_occurrences, requires_overload_evaluation,
+    ArgumentContextCache, ArgumentTypeContext, CallableDescription, CheckTypesMode,
+    DirectCandidates, OverloadSet, inferable_typevar_occurrences, requires_overload_evaluation,
 };
 use crate::types::call::{Binding, Bindings, CallArguments, CallError, CallErrorKind};
 use crate::types::callable::CallableTypeKind;
@@ -71,9 +73,8 @@ use crate::types::diagnostic::{
     self, ABSTRACT_CLASS_INSTANTIATION, AssignmentDeclaration, CONFLICTING_DECLARATIONS,
     CYCLIC_TYPE_ALIAS_DEFINITION, DYNAMIC_FUNCTION_DECORATOR_RETURN, GeneratorMismatchKind,
     INEFFECTIVE_FINAL, INVALID_ARGUMENT_TYPE, INVALID_ASSIGNMENT, INVALID_ATTRIBUTE_ACCESS,
-    INVALID_DECLARATION, INVALID_ENUM_MEMBER_ANNOTATION, INVALID_LEGACY_TYPE_VARIABLE,
-    INVALID_NEWTYPE, INVALID_PARAMSPEC, INVALID_TYPE_ALIAS_TYPE, INVALID_TYPE_FORM,
-    INVALID_TYPE_VARIABLE_BOUND, INVALID_TYPE_VARIABLE_CONSTRAINTS, INVALID_TYPE_VARIABLE_DEFAULT,
+    INVALID_DECLARATION, INVALID_ENUM_MEMBER_ANNOTATION, INVALID_NEWTYPE, INVALID_PARAMSPEC,
+    INVALID_TYPE_ALIAS_TYPE, INVALID_TYPE_FORM, INVALID_TYPE_VARIABLE_DEFAULT,
     MISMATCHED_NEWTYPE_NAME, MISMATCHED_SENTINEL_NAME, MISMATCHED_TYPE_ALIAS_NAME,
     MISSING_ATTRIBUTE, MISSING_UNION_ATTRIBUTE, NOT_CALLABLE, POSSIBLY_MISSING_IMPLICIT_CALL,
     POSSIBLY_MISSING_SUBMODULE, UNRESOLVED_GLOBAL, UNRESOLVED_REFERENCE, UNSOUND_ASSIGNMENT,
@@ -105,9 +106,10 @@ use crate::types::generics::{
     GenericContext, Specialization, SpecializationBuilder, bind_typevar, typing_self,
 };
 use crate::types::infer::builder::binary_expressions::{
-    BinaryInferenceState, has_in_place_operator,
+    BinaryInferenceState, LiteralResultBound, has_in_place_operator,
 };
 use crate::types::infer::builder::expression_map::ExpressionMap;
+use crate::types::infer::builder::legacy_typevar::{LegacyTypeVarConstructor, LegacyTypeVarKind};
 use crate::types::infer::builder::named_tuple::NamedTupleKind;
 use crate::types::infer::builder::paramspec_validation::validate_paramspec_components;
 use crate::types::infer::{
@@ -134,9 +136,7 @@ use crate::types::type_alias::{
     ManualPEP695TypeAliasType, PEP695TypeAliasType, type_alias_arguments,
 };
 use crate::types::typed_dict::{TypedDictAssignmentKind, TypedDictKeyAssignment};
-use crate::types::typevar::{
-    BoundTypeVarIdentity, TypeVarConstraints, TypeVarIdentity, TypeVarInstance, TypeVarSet,
-};
+use crate::types::typevar::{BoundTypeVarIdentity, TypeVarIdentity, TypeVarInstance, TypeVarSet};
 use crate::types::unpacker::{
     UnpackResult, fixed_sequence_elements, sequence_from_literal_elements,
     tuple_literal_needs_promotion,
@@ -189,6 +189,7 @@ mod expression_map;
 mod final_attribute;
 mod function;
 mod imports;
+mod legacy_typevar;
 mod named_tuple;
 mod new_class;
 mod paramspec_validation;
@@ -666,8 +667,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             db,
             env,
             InferenceRegion::Definition(definition),
-            program_file.file(db),
-            program_file,
             semantic_index(db, program_file),
             module,
         )
@@ -678,14 +677,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         db: &'db dyn Db,
         env: &'ast ProgramEnvironment<'db>,
         region: InferenceRegion<'db>,
-        file: File,
-        program_file: ProgramFile<'db>,
         index: &'db SemanticIndex<'db>,
         module: &'ast ParsedModuleRef,
     ) -> Self {
         let scope = region.scope(db);
         Self {
-            context: InferContext::new(db, env, scope, file, program_file, module),
+            context: InferContext::new(db, env, scope, index.file, index.program_file, module),
             index,
             region,
             scope,
@@ -1380,7 +1377,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             }
         }
 
-        // Infer deferred types for all definitions.
+        self.finish_scope_inference();
+    }
+
+    /// Infer deferred definitions and check the completed scope.
+    ///
+    /// Inferring a type alias can recursively enter another scope. Keep the stack space
+    /// for these checks out of each enclosing scope while we infer its body.
+    #[inline(never)]
+    fn finish_scope_inference(&mut self) {
         let deferred_definitions: Vec<_> = std::mem::take(&mut self.deferred).into_iter().collect();
         for definition in &deferred_definitions {
             if let DefinitionKind::Function(function) = definition.kind(self.db()) {
@@ -2393,7 +2398,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 value,
             }) = statement
             {
-                self.check_unused_awaitable(value);
+                self.check_unused_coroutine(value);
             }
         }
 
@@ -2857,7 +2862,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             union.add_in_place(narrowed_ty);
         }
 
-        self.bindings.insert(definition, union.build());
+        let ty = union.build().propagate_widened_inference(db, env);
+        self.bindings.insert(definition, ty);
     }
 
     fn infer_nested_bindings_definition(
@@ -2927,7 +2933,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
         let ty = union.build();
         let ty = match nested_bindings_kind.execution {
-            NestedBindingExecution::Lazy => ty,
+            NestedBindingExecution::Lazy => ty.propagate_widened_inference(db, env),
             NestedBindingExecution::Eager => ty.promote(db, env),
         };
         self.bindings.insert(definition, ty);
@@ -3400,7 +3406,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 }
                 let frozen_dataclass_dispatch = object_ty
                     .nominal_class(db, env)
-                    .and_then(|class| class.static_class_literal(db))
+                    .and_then(|class| class.static_class_literal_and_specialization(db))
                     .and_then(|(class, specialization)| {
                         class.inherited_frozen_dataclass_dispatch(
                             db,
@@ -3791,33 +3797,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                             .as_class_literal()
                             .and_then(|cls| cls.known(self.db()))
                         {
-                            Some(
-                                typevar_class @ (KnownClass::TypeVar
-                                | KnownClass::ExtensionsTypeVar),
-                            ) => self.infer_legacy_typevar(
-                                target,
-                                call_expr,
-                                definition,
-                                typevar_class,
-                            ),
-                            Some(
-                                paramspec_class @ (KnownClass::ParamSpec
-                                | KnownClass::ExtensionsParamSpec),
-                            ) => self.infer_legacy_paramspec(
-                                target,
-                                call_expr,
-                                definition,
-                                paramspec_class,
-                            ),
-                            Some(
-                                typevartuple_class @ (KnownClass::TypeVarTuple
-                                | KnownClass::ExtensionsTypeVarTuple),
-                            ) => self.infer_legacy_typevartuple(
-                                target,
-                                call_expr,
-                                definition,
-                                typevartuple_class,
-                            ),
+                            Some(class)
+                                if let Some(constructor) =
+                                    LegacyTypeVarConstructor::from_known_class(class) =>
+                            {
+                                self.infer_legacy_typevar(
+                                    target,
+                                    call_expr,
+                                    definition,
+                                    constructor,
+                                )
+                            }
                             Some(KnownClass::NewType) => {
                                 self.infer_newtype_expression(target, call_expr, definition)
                             }
@@ -4133,8 +4123,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     fn infer_assignment_deferred(&mut self, target: &ast::Expr, value: &'ast ast::Expr) {
         let db = self.db();
         let env = self.program_environment();
-        // Infer deferred bounds/constraints/defaults of a legacy TypeVar / ParamSpec / NewType,
-        // and field types for functional TypedDict.
         let ast::Expr::Call(ast::ExprCall {
             func, arguments, ..
         }) = value
@@ -4203,76 +4191,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             self.infer_new_class_deferred(definition, value);
             return;
         }
-        let mut constraint_tys = Vec::new();
-        for arg in arguments.args.iter().skip(1) {
-            let constraint = self.infer_type_expression(arg);
-            constraint_tys.push(constraint);
 
-            if constraint.has_typevar_or_typevar_instance(db, env)
-                && let Some(builder) = self
-                    .context
-                    .report_lint(&INVALID_TYPE_VARIABLE_CONSTRAINTS, arg)
-            {
-                builder.into_diagnostic("TypeVar constraint cannot be generic");
-            }
-        }
-        let mut bound_or_constraints = if !constraint_tys.is_empty() {
-            Some(TypeVarBoundOrConstraints::Constraints(
-                TypeVarConstraints::new(self.db(), constraint_tys.into_boxed_slice()),
-            ))
-        } else {
-            None
-        };
-        if let Some(bound) = arguments.find_keyword("bound") {
-            let bound_type = self.infer_type_expression(&bound.value);
-            bound_or_constraints = Some(TypeVarBoundOrConstraints::UpperBound(bound_type));
-
-            if bound_type.has_typevar_or_typevar_instance(db, env)
-                && let Some(builder) = self
-                    .context
-                    .report_lint(&INVALID_TYPE_VARIABLE_BOUND, bound)
-            {
-                builder.into_diagnostic("TypeVar upper bound cannot be generic");
-            }
-        }
-        if let Some(default) = arguments.find_keyword("default") {
-            if matches!(
-                known_class,
-                Some(KnownClass::TypeVarTuple | KnownClass::ExtensionsTypeVarTuple)
-            ) {
-                self.infer_typevartuple_default(&default.value, None);
-            } else if matches!(
-                known_class,
-                Some(KnownClass::ParamSpec | KnownClass::ExtensionsParamSpec)
-            ) {
-                // Pass `None` for the name: the outer-scope typevar check inside
-                // `infer_paramspec_default` is only relevant for PEP 695 type parameter
-                // scopes. Legacy ParamSpec definitions live at module/class-body scope,
-                // so the check would be a no-op here. Out-of-scope defaults for legacy
-                // typevars are instead validated by `check_legacy_typevar_defaults`
-                // (for functions) and `report_invalid_typevar_default_reference`
-                // (for classes).
-                self.infer_paramspec_default(&default.value, None);
-            } else {
-                let default_ty = self.infer_type_expression(&default.value);
-                let bound_or_constraints_node = arguments
-                    .find_keyword("bound")
-                    .map(|kw| BoundOrConstraintsNodes::Bound(&kw.value))
-                    .or_else(|| {
-                        if arguments.args.len() < 3 {
-                            return None;
-                        }
-                        Some(BoundOrConstraintsNodes::Constraints(&arguments.args[1..]))
-                    });
-                self.validate_typevar_default(
-                    target.as_name_expr().map(|name| &*name.id),
-                    bound_or_constraints,
-                    default_ty,
-                    &default.value,
-                    bound_or_constraints_node,
-                );
-            }
-        }
+        // Deferred inference resolves the callee again. If we can't identify it here,
+        // infer the default as an ordinary type expression, as we do for `TypeVar`.
+        let kind = known_class
+            .and_then(LegacyTypeVarConstructor::from_known_class)
+            .map_or(LegacyTypeVarKind::TypeVar, |constructor| constructor.kind);
+        self.infer_legacy_typevar_deferred(target, arguments, kind);
     }
 
     // Infer the deferred base type of a NewType.
@@ -5361,28 +5286,31 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 let value_ty = infer_value_ty.infer_loud(self, TypeContext::default());
 
                 let mut operation_failed = false;
-                let Ok(result_ty) = state.try_map_union(db, env, union, |elem_type, state| {
-                    let result_ty = match self.infer_augmented_op(
-                        assignment,
-                        elem_type,
-                        value_expr,
-                        &mut |builder, tcx| {
-                            if tcx == TypeContext::default() {
-                                value_ty
-                            } else {
-                                infer_value_ty.infer_silent(builder, tcx)
+                let bound = LiteralResultBound::new(db, op, union, value_ty)
+                    .filter(|bound| !has_in_place_operator(db, env.program(db), bound.class, op));
+                let Ok(result_ty) =
+                    state.try_map_union(db, env, union, bound, |elem_type, state| {
+                        let result_ty = match self.infer_augmented_op(
+                            assignment,
+                            elem_type,
+                            value_expr,
+                            &mut |builder, tcx| {
+                                if tcx == TypeContext::default() {
+                                    value_ty
+                                } else {
+                                    infer_value_ty.infer_silent(builder, tcx)
+                                }
+                            },
+                            state,
+                        ) {
+                            Ok(ty) => ty,
+                            Err(recovery_ty) => {
+                                operation_failed = true;
+                                recovery_ty
                             }
-                        },
-                        state,
-                    ) {
-                        Ok(ty) => ty,
-                        Err(recovery_ty) => {
-                            operation_failed = true;
-                            recovery_ty
-                        }
-                    };
-                    Ok::<_, Infallible>(result_ty)
-                });
+                        };
+                        Ok::<_, Infallible>(result_ty)
+                    });
 
                 if operation_failed {
                     Err(result_ty)
@@ -6337,7 +6265,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
              arguments: &mut CallArguments<'call, 'db>,
              bindings: &mut Bindings<'db>,
              tcx,
-             narrowing| {
+             required_return_ty: Option<Type<'db>>| {
                 if fixpoint_iteration_limit == 0 {
                     builder.infer_and_check_argument_types_simple(
                         ast_arguments.clone(),
@@ -6347,7 +6275,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         &constraints,
                         tcx,
                         &overload_candidates,
-                        narrowing,
+                        required_return_ty,
                     )
                 } else {
                     builder.infer_and_check_argument_types_unified(
@@ -6360,8 +6288,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         &generic_arguments,
                         fixpoint_iteration_limit,
                         &overload_candidates,
-                        narrowing,
-                    )
+                        required_return_ty.is_some(),
+                    );
+                    ControlFlow::Continue(())
                 }
             };
 
@@ -6395,7 +6324,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             })
         };
 
-        let mut try_infer = |target_ty| {
+        let mut try_infer = |target_ty, required_return_ty| {
             let mut speculative_builder = self.speculate();
             let mut speculative_bindings = bindings.clone();
             let mut speculative_argument_types = argument_types.clone();
@@ -6405,9 +6334,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 &mut speculative_argument_types,
                 &mut speculative_bindings,
                 call_expression_tcx.with_expected_type(Some(target_ty)),
-                true,
+                Some(required_return_ty),
             )
-            .ok()?;
+            .continue_value()?;
+            speculative_bindings.as_result(db).ok()?;
 
             // Nested calls can return recovery types after binding fails. Those types can make
             // this call appear compatible with the target, but do not justify committing to it.
@@ -6441,14 +6371,18 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 target_ty
             };
 
-            // If there is a possibility that we will retry inference against the full declared
-            // union, we must attempt to narrow to all eligible members whenever the call's return
-            // type is compatible with the full union.
+            // When we may retry against the declared union, a result compatible with that union
+            // can provide evidence for widening even if we cannot narrow to this member.
+            let required_return_ty = if should_retry_union {
+                expected_ty
+            } else {
+                compatible_ty
+            };
             let return_matches_target = if should_retry_union {
                 *is_compatible_with_expected_ty
-                    .get_or_insert_with(|| is_compatible_target(expected_ty))
+                    .get_or_insert_with(|| is_compatible_target(required_return_ty))
             } else {
-                is_compatible_target(compatible_ty)
+                is_compatible_target(required_return_ty)
             };
             if !return_matches_target {
                 return None;
@@ -6474,7 +6408,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             }
 
             // Attempt to infer the argument types using the target type context.
-            let attempt = try_infer(target_ty)?;
+            let attempt = try_infer(target_ty, required_return_ty)?;
             let return_ty = attempt.0.return_type(db, env);
             if return_ty.is_assignable_to(db, env, compatible_ty) {
                 // Successfully inferred a result compatible with the type context.
@@ -6577,8 +6511,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             None
         };
 
-        if let Some(target) = retry_target
-            && let Some(attempt) = try_infer(target)
+        if let Some((target, expected_ty)) = retry_target.zip(call_expression_tcx.expected_type())
+            && let Some(attempt) = try_infer(target, expected_ty)
             // If the solver performed a diagnostic fallback during the retry attempt, we prefer
             // the individual member specializations.
             && (narrowed.is_empty() || !attempt.0.ignored_declared_constraints())
@@ -6592,7 +6526,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let mut narrowed = narrowed.into_iter();
         let result = match narrowed.next() {
-            Some((narrowed_bindings, narrowed_arguments, builder)) if narrowed.len() > 0 => {
+            Some((narrowed_bindings, narrowed_arguments, ref builder)) if narrowed.len() > 0 => {
                 // If there are multiple applicable type contexts, infer the arguments without type
                 // context as the default inference.
                 for (index, argument) in ast_arguments.enumerate() {
@@ -6629,16 +6563,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 //
                 // TODO: We could also attempt an inference without type context, but this
                 // leads to similar performance issues.
-                match infer_and_check_argument_types(
+                let _ = infer_and_check_argument_types(
                     self,
                     argument_types,
                     &mut bindings,
                     call_expression_tcx,
-                    false,
-                ) {
-                    Ok(()) => Ok(CallArgumentInference::new(bindings, argument_types)),
-                    Err(error) => Err(CallError(error, Box::new(bindings))),
-                }
+                    None,
+                );
+                bindings
+                    .into_result(db)
+                    .map(|bindings| CallArgumentInference::new(bindings, argument_types))
             }
         };
 
@@ -6659,12 +6593,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         constraints: &ConstraintSetBuilder<'db>,
         call_expression_tcx: TypeContext<'db>,
         candidates: &OverloadSet,
-        narrowing: bool,
-    ) -> Result<(), CallErrorKind> {
+        required_return_ty: Option<Type<'db>>,
+    ) -> ControlFlow<()> {
         let db = self.db();
         let env = self.program_environment();
         let requires_overload_evaluation = requires_overload_evaluation(candidates);
-        let arguments_tcx = self.collect_call_arguments_type_context(
+        let mut arguments_tcx = self.collect_call_arguments_type_context(
+            ast_arguments.clone(),
             argument_types,
             bindings,
             requires_overload_evaluation.then_some(candidates),
@@ -6678,12 +6613,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             self.infer_all_argument_types(
                 ast_arguments,
                 argument_types,
-                &arguments_tcx,
+                &mut arguments_tcx,
                 infer_argument_ty,
-                CallArgumentInferenceMode::commit_for(candidates, narrowing),
+                CallArgumentInferenceMode::commit_for(candidates, required_return_ty.is_some()),
+                None,
             );
 
-            return bindings.check_types_impl(
+            return bindings.check_union_elements(
                 db,
                 env,
                 constraints,
@@ -6691,52 +6627,81 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 call_expression_tcx,
                 &self.dataclass_field_specifiers,
                 CheckTypesMode::Finalize,
+                required_return_ty,
             );
         }
 
         // Otherwise, we first infer the argument types speculatively.
         let mut speculative_builder = self.speculate();
         let mut checked_argument_types = argument_types.clone();
+        let mut direct = bindings.direct_candidates(candidates, argument_types);
         speculative_builder.infer_all_argument_types(
             ast_arguments.clone(),
             &mut checked_argument_types,
-            &arguments_tcx,
+            &mut arguments_tcx,
             infer_argument_ty,
-            // If there are multiple matching overloads, we will re-infer with the final set
-            // of matching overloads after overload evaluation, and so can avoid the default
-            // inference here.
             CallArgumentInferenceMode::Speculate,
+            direct.as_mut(),
         );
+        // Only the contexts available before checking each argument contribute completions.
+        // In particular, an unfinished string can make every overload fail.
+        let expected_types = std::mem::take(&mut speculative_builder.expected_types);
+        let mut recovering = false;
+        if let Some(direct) = direct.map(DirectCandidates::finish) {
+            if let Some(pending) = bindings.check_direct_overloads(
+                db,
+                env,
+                constraints,
+                &checked_argument_types,
+                call_expression_tcx,
+                &direct,
+            ) {
+                speculative_builder.infer_all_argument_types(
+                    ast_arguments.clone(),
+                    &mut checked_argument_types,
+                    &mut arguments_tcx,
+                    infer_argument_ty,
+                    CallArgumentInferenceMode::Speculate,
+                    None,
+                );
+                recovering = direct != *candidates;
+                pending.finish(&checked_argument_types);
+            }
+            bindings.finalize_argument_inference(
+                db,
+                env,
+                &checked_argument_types,
+                &self.dataclass_field_specifiers,
+            );
+        } else {
+            bindings.check_types_impl(
+                db,
+                env,
+                constraints,
+                &checked_argument_types,
+                call_expression_tcx,
+                &self.dataclass_field_specifiers,
+                CheckTypesMode::Finalize,
+            );
+        }
 
-        let result = bindings.check_types_impl(
-            db,
-            env,
-            constraints,
-            &checked_argument_types,
-            call_expression_tcx,
-            &self.dataclass_field_specifiers,
-            CheckTypesMode::Finalize,
-        );
-
-        // And re-infer argument types after overload evaluation, ensuring that only
-        // inferred types and diagnostics from matching overloads are preserved.
-        let arguments_tcx = self.collect_call_arguments_type_context(
-            &checked_argument_types,
-            bindings,
-            None,
-            constraints,
-            call_expression_tcx,
-        );
-        self.infer_all_argument_types(
+        // The best failing overload used for diagnostics might have been ruled out by
+        // an earlier argument. Don't let it reintroduce its completion candidates.
+        let previous = recovering.then(|| std::mem::take(&mut self.expected_types));
+        self.commit_matching_arguments(
             ast_arguments,
             argument_types,
-            &arguments_tcx,
             infer_argument_ty,
-            CallArgumentInferenceMode::Commit,
+            bindings,
+            constraints,
+            call_expression_tcx,
+            &checked_argument_types,
         );
-        self.union_expected_types(&speculative_builder.expected_types);
-
-        result
+        if let Some(previous) = previous {
+            self.expected_types = previous;
+        }
+        self.union_expected_types(&expected_types);
+        ControlFlow::Continue(())
     }
 
     /// Infer generic call arguments under fixpoint iteration, allowing arguments to contribute
@@ -6754,11 +6719,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         fixpoint_iteration_limit: usize,
         candidates: &OverloadSet,
         narrowing: bool,
-    ) -> Result<(), CallErrorKind> {
+    ) {
         let db = self.db();
         let requires_overload_evaluation = requires_overload_evaluation(candidates);
 
         let mut arguments_tcx = self.collect_call_arguments_type_context(
+            ast_arguments.clone(),
             argument_types,
             bindings,
             Some(candidates),
@@ -6778,7 +6744,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             speculative_builder.infer_all_argument_types(
                 ast_arguments.clone(),
                 &mut next_argument_types,
-                &arguments_tcx,
+                &mut arguments_tcx,
                 infer_argument_ty,
                 if requires_overload_evaluation {
                     // If there are multiple matching overloads, we will re-infer with the final set
@@ -6788,6 +6754,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 } else {
                     CallArgumentInferenceMode::commit_for(candidates, narrowing)
                 },
+                None,
             );
 
             let inferred_types_converged = next_argument_types
@@ -6802,7 +6769,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 next_bindings = bindings.clone();
             }
 
-            let _ = next_bindings.check_types_impl(
+            next_bindings.check_types_impl(
                 db,
                 self.program_environment(),
                 constraints,
@@ -6821,6 +6788,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
             // Collect the argument constraints based on the newly inferred types.
             let next_arguments_tcx = self.collect_call_arguments_type_context(
+                ast_arguments.clone(),
                 &next_argument_types,
                 &next_bindings,
                 Some(candidates),
@@ -6843,33 +6811,23 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         };
 
         // Discard any non-matching constructors overloads now that the inferred types have converged.
-        let result = next_bindings.finalize_argument_inference(
+        next_bindings.finalize_argument_inference(
             db,
             self.program_environment(),
             &converged_argument_types,
             &self.dataclass_field_specifiers,
         );
 
-        // If the set of candidate bindings contained multiple matching overloads, re-infer the argument
-        // types against the final set of matching overloads, such that only the relevant diagnostics
-        // and inferred types are preserved.
         if requires_overload_evaluation {
-            let arguments_tcx = self.collect_call_arguments_type_context(
-                &converged_argument_types,
-                &next_bindings,
-                None,
-                constraints,
-                call_expression_tcx,
-            );
-
-            self.infer_all_argument_types(
+            self.commit_matching_arguments(
                 ast_arguments.clone(),
                 argument_types,
-                &arguments_tcx,
                 infer_argument_ty,
-                CallArgumentInferenceMode::Commit,
+                &next_bindings,
+                constraints,
+                call_expression_tcx,
+                &converged_argument_types,
             );
-
             self.union_expected_types(&converged_builder.expected_types);
         } else {
             // Otherwise, we can simply use the newly inferred types.
@@ -6878,12 +6836,44 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
 
         *bindings = next_bindings;
-        result
+    }
+
+    /// Re-infer arguments with the final bindings to commit their types and diagnostics.
+    // Allocate the final contexts after recursive speculative inference returns.
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments)]
+    fn commit_matching_arguments(
+        &mut self,
+        ast_arguments: ArgumentsIter<'_>,
+        argument_types: &mut CallArguments<'_, 'db>,
+        infer_argument_ty: &mut dyn FnMut(&mut Self, ArgExpr<'db, '_>) -> Type<'db>,
+        bindings: &Bindings<'db>,
+        constraints: &ConstraintSetBuilder<'db>,
+        call_expression_tcx: TypeContext<'db>,
+        checked_argument_types: &CallArguments<'_, 'db>,
+    ) {
+        let mut arguments_tcx = self.collect_call_arguments_type_context(
+            ast_arguments.clone(),
+            checked_argument_types,
+            bindings,
+            None,
+            constraints,
+            call_expression_tcx,
+        );
+        self.infer_all_argument_types(
+            ast_arguments,
+            argument_types,
+            &mut arguments_tcx,
+            infer_argument_ty,
+            CallArgumentInferenceMode::Commit,
+            None,
+        );
     }
 
     /// Collects the type contexts used to infer the arguments of a call expression.
     fn collect_call_arguments_type_context<'bindings>(
         &self,
+        ast_arguments: ArgumentsIter<'_>,
         argument_types: &CallArguments<'_, 'db>,
         bindings: &'bindings Bindings<'db>,
         candidates: Option<&'bindings OverloadSet>,
@@ -6919,11 +6909,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
 
         // Collect the type context of each argument from each matching overload.
-        (0..argument_types.len())
-            .map(|argument_index| {
-                if argument_types.is_variadic(argument_index) {
+        ast_arguments
+            .enumerate()
+            .map(|(argument_index, argument)| {
+                if argument.is_variadic() {
                     return None;
                 }
+
+                let expected_type_use = self.expected_type_use(argument.value());
 
                 let contexts = overloads_with_binding
                     .iter()
@@ -6935,26 +6928,43 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                             binding,
                             argument_types,
                             argument_index,
+                            expected_type_use,
                             call_expression_tcx,
                             cache,
                         )
                     });
                 Some(match contexts.exactly_one() {
                     Ok(context) => MatchingArgumentTypeContext::Unique(context),
-                    Err(contexts) => MatchingArgumentTypeContext::Many(contexts.collect()),
+                    Err(contexts) => {
+                        let contexts: Vec<_> = contexts.collect();
+                        // With no expected type, a single inference supplies the fallback
+                        // type for every overload. In a mixed set, keep each lookup key.
+                        if !contexts.is_empty()
+                            && contexts
+                                .iter()
+                                .flatten()
+                                .all(|context| context.type_context() == TypeContext::default())
+                        {
+                            MatchingArgumentTypeContext::Unique(None)
+                        } else {
+                            MatchingArgumentTypeContext::Many(contexts)
+                        }
+                    }
                 })
             })
             .collect()
     }
 
-    /// Infers every call argument using the provided set of type context.
+    /// Infer each argument under the given contexts. When tracking direct candidates,
+    /// leave only the outstanding contexts in the buffer for expansion and recovery.
     fn infer_all_argument_types(
         &mut self,
         ast_arguments: ArgumentsIter<'_>,
         argument_types: &mut CallArguments<'_, 'db>,
-        arguments_tcx: &[Option<MatchingArgumentTypeContext<'db>>],
+        arguments_tcx: &mut [Option<MatchingArgumentTypeContext<'db>>],
         infer_argument_ty: &mut dyn FnMut(&mut Self, ArgExpr<'db, '_>) -> Type<'db>,
         mode: CallArgumentInferenceMode,
+        mut direct: Option<&mut DirectCandidates<'_, 'db>>,
     ) {
         let insert_argument_ty =
             |argument_index,
@@ -6982,7 +6992,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             }
             let ast_argument = ast_argument.value();
 
-            let Some(argument_tcx) = &arguments_tcx[argument_index] else {
+            let Some(argument_tcx) = &mut arguments_tcx[argument_index] else {
                 continue;
             };
 
@@ -7010,6 +7020,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         self.context.clear_failed_call();
                     }
                     insert_argument_ty(argument_index, inferred_ty, argument_tcx, argument_types);
+
+                    // A shared context leaves nothing to infer when retrying deferred overloads.
+                    if direct.is_some() {
+                        arguments_tcx[argument_index] = None;
+                    }
                 }
 
                 MatchingArgumentTypeContext::Many(argument_tcx) => {
@@ -7043,7 +7058,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     // as inner expressions are repeatedly inferred with the same type context.
                     let teardown_expression_cache = self.setup_expression_cache();
 
-                    for argument_tcx in argument_tcx {
+                    let deferred = direct
+                        .as_ref()
+                        .map(|direct| direct.defer_contexts(argument_index, argument_tcx))
+                        .unwrap_or_default();
+
+                    for argument_tcx in argument_tcx.iter() {
                         let inference_cache_key =
                             argument_tcx.map(ArgumentTypeContext::inference_cache_key);
                         if let Some(inferred_ty) =
@@ -7078,7 +7098,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         );
 
                         inferred_by_cache_key.insert(inference_cache_key, inferred_ty);
-                        self.union_expected_types(&speculative_builder.expected_types);
+                        if deferred.allows_completions(argument_tcx.as_ref()) {
+                            self.union_expected_types(&speculative_builder.expected_types);
+                        }
+                    }
+
+                    if let Some(direct) = &mut direct {
+                        *argument_tcx = deferred.contexts;
+                        let arg = argument_types.get(argument_index).unwrap();
+                        direct.observe_argument(self.db(), argument_index, arg);
                     }
 
                     if teardown_expression_cache {
@@ -7316,29 +7344,39 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 ty
             }
 
-            _ => {
-                // The expression is uncached, infer it independently and cache the inference results.
-                let mut speculative_builder = self.speculate();
-                let ty = speculative_builder.infer_expression_uncached(expression, tcx);
-                let inference = speculative_builder.into_expression_cache_entry();
-
-                let cached = if inference.is_single_expression(expression_key, ty) {
-                    self.store_expression_type(expression, ty);
-                    ExpressionCacheEntry::Small(ty)
-                } else {
-                    self.extend_expression_cache_entry(&inference);
-                    ExpressionCacheEntry::Full(Rc::new(inference))
-                };
-
-                if let Some(expression_cache) = &self.expression_cache {
-                    expression_cache
-                        .borrow_mut()
-                        .insert(expression_key, tcx, cached);
-                }
-
-                ty
-            }
+            _ => self.infer_and_cache_expression(expression, tcx),
         }
+    }
+
+    // Keep the speculative builder off the stack when the expression cache is disabled.
+    #[inline(never)]
+    fn infer_and_cache_expression(
+        &mut self,
+        expression: &ast::Expr,
+        tcx: TypeContext<'db>,
+    ) -> Type<'db> {
+        let expression_key = expression.into();
+
+        // Infer the expression independently so we can cache its inference results.
+        let mut speculative_builder = self.speculate();
+        let ty = speculative_builder.infer_expression_uncached(expression, tcx);
+        let inference = speculative_builder.into_expression_cache_entry();
+
+        let cached = if inference.is_single_expression(expression_key, ty) {
+            self.store_expression_type(expression, ty);
+            ExpressionCacheEntry::Small(ty)
+        } else {
+            self.extend_expression_cache_entry(&inference);
+            ExpressionCacheEntry::Full(Rc::new(inference))
+        };
+
+        if let Some(expression_cache) = &self.expression_cache {
+            expression_cache
+                .borrow_mut()
+                .insert(expression_key, tcx, cached);
+        }
+
+        ty
     }
 
     fn infer_expression_uncached(
@@ -7440,6 +7478,45 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let ty = self.apply_type_context(expression, ty, tcx);
         self.store_expression_type(expression, ty);
         ty
+    }
+
+    fn expected_type_use(&self, expression: &ast::Expr) -> ExpectedTypeUse {
+        // In `return f(xs)`, the parameter can constrain an earlier `xs = []`
+        // even though inference of the name itself only reads its binding.
+        if self
+            .index
+            .unannotated_collection_initializer(expression)
+            .is_some()
+        {
+            return ExpectedTypeUse::InferExpression;
+        }
+
+        // These expressions don't pass their expected type to their children in
+        // `infer_value_expression_impl`. Context can still affect the value itself.
+        match expression {
+            ast::Expr::Name(_)
+            | ast::Expr::Attribute(_)
+            | ast::Expr::NumberLiteral(_)
+            | ast::Expr::BooleanLiteral(_)
+            | ast::Expr::BytesLiteral(_)
+            | ast::Expr::NoneLiteral(_)
+            | ast::Expr::EllipsisLiteral(_)
+            | ast::Expr::FString(_)
+            | ast::Expr::UnaryOp(_)
+            | ast::Expr::Compare(_)
+            | ast::Expr::Subscript(_) => ExpectedTypeUse::InterpretValue,
+            // String completions also use the original annotation.
+            ast::Expr::StringLiteral(_) if !collects_expected_types(self.db(), self.file()) => {
+                ExpectedTypeUse::InterpretValue
+            }
+            ast::Expr::BinOp(binary)
+                if !binary_expressions::operand_uses_context(&binary.left)
+                    && !binary_expressions::operand_uses_context(&binary.right) =>
+            {
+                ExpectedTypeUse::InterpretValue
+            }
+            _ => ExpectedTypeUse::InferExpression,
+        }
     }
 
     /// Applies the provided type context to an already inferred type.
@@ -7908,6 +7985,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         KnownClass::EllipsisType.to_instance(db, self.program_environment())
     }
 
+    // Keep the speculative builder for union members off the stack for other expressions.
+    #[inline(never)]
     fn infer_tuple_expression(
         &mut self,
         tuple: &ast::ExprTuple,
@@ -8592,13 +8671,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
                 let path_bounds =
                     identity_instance.assignable_solutions_with_inferable(db, env, tcx, inferable);
+                let preliminary_solver = CandidateSolutions::preliminary_solver(db, env);
                 let solutions = path_bounds.solve_with(|variance, path_bound| {
                     let identity = path_bound.bound_typevar.identity(db);
                     elt_tcx_variance
                         .entry(identity)
                         .and_modify(|current| *current = current.join(variance))
                         .or_insert(variance);
-                    CandidateSolutions::preliminary_solve(db, env, &constraints, path_bound)
+                    preliminary_solver(path_bound)
                 });
 
                 match solutions {
@@ -10601,42 +10681,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 }
             }
 
-            // Inference of correctly-placed `TypeVar`, `ParamSpec`, `NewType`, and
-            // `TypeAliasType` definitions is done in `infer_legacy_typevar`,
-            // `infer_paramspec`, `infer_newtype_expression`, and
-            // `infer_typealiastype_call`, and doesn't use the full call-binding
-            // machinery. If we reach here, it means that someone is trying to
-            // instantiate one of these in an invalid context.
+            // Simple assignments of legacy type variables, NewType, and TypeAliasType
+            // bypass regular call binding. Reaching one here means the assignment is invalid.
             match class.known(self.db()) {
-                Some(KnownClass::TypeVar | KnownClass::ExtensionsTypeVar) => {
-                    if let Some(builder) = self
-                        .context
-                        .report_lint(&INVALID_LEGACY_TYPE_VARIABLE, call_expression)
-                    {
-                        builder.into_diagnostic(
-                            "A `TypeVar` definition must be a simple variable assignment",
-                        );
-                    }
-                }
-                Some(KnownClass::ParamSpec | KnownClass::ExtensionsParamSpec) => {
-                    if let Some(builder) = self
-                        .context
-                        .report_lint(&INVALID_PARAMSPEC, call_expression)
-                    {
-                        builder.into_diagnostic(
-                            "A `ParamSpec` definition must be a simple variable assignment",
-                        );
-                    }
-                }
-                Some(KnownClass::TypeVarTuple | KnownClass::ExtensionsTypeVarTuple) => {
-                    if let Some(builder) = self
-                        .context
-                        .report_lint(&INVALID_LEGACY_TYPE_VARIABLE, call_expression)
-                    {
-                        builder.into_diagnostic(
-                            "A `TypeVarTuple` definition must be a simple variable assignment",
-                        );
-                    }
+                Some(class)
+                    if let Some(constructor) =
+                        LegacyTypeVarConstructor::from_known_class(class) =>
+                {
+                    constructor
+                        .kind
+                        .report_invalid_assignment(&self.context, call_expression);
                 }
                 Some(KnownClass::NewType) => {
                     if let Some(builder) =
@@ -11888,7 +11942,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
                     let bound_on_instance = match value_type {
                         Type::ClassLiteral(class) => {
-                            !class.instance_member(db, env, None, attr).is_undefined()
+                            !class.instance_member(db, env, attr).is_undefined()
                         }
                         Type::SubclassOf(subclass_of @ SubclassOfType { .. }) => {
                             match subclass_of.subclass_of() {
@@ -12962,6 +13016,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let context = context.finish();
 
         FunctionDecoratorInference {
+            is_cycle_head: false,
             legacy_aliases: legacy_aliases.into_iter().collect(),
             deferred_name_loads: FrozenSet::from(deferred_name_loads),
             expression_types: expressions.freeze(),
@@ -13153,12 +13208,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return None;
         }
 
-        // TODO: Support return type inference for async functions and generators
-        if function.is_async
-            || self
-                .scope()
-                .file_scope_id(db)
-                .is_generator_function(self.index)
+        // TODO: Support return type inference for generators
+        if self
+            .scope()
+            .file_scope_id(db)
+            .is_generator_function(self.index)
         {
             return None;
         }
@@ -13306,15 +13360,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             type_expression_flags: _,
         } = *self;
 
-        let mut builder = TypeInferenceBuilder::new(
-            db,
-            self.program_environment(),
-            region,
-            self.file(),
-            self.program_file(),
-            index,
-            self.module(),
-        );
+        let mut builder =
+            TypeInferenceBuilder::new(db, self.program_environment(), region, index, self.module());
 
         // Speculated builders are often discarded immediately.
         builder.context.defuse();
@@ -14256,12 +14303,9 @@ impl<'db, 'ast> AddBinding<'db, 'ast> {
             // Arbitrary data descriptors can transform the assigned value, but slot descriptors
             // write it directly into instance storage.
             if uses_getattr
-                || assignment_attribute_members(db, env, value_ty, &attr.id)
-                    .and_then(AssignmentAttributeMembers::type_member)
-                    .and_then(|member| member.place.ignore_possibly_undefined())
-                    .is_some_and(|ty| {
-                        ty.may_be_data_descriptor(db, env) && !matches!(ty, Type::SlotDescriptor(_))
-                    })
+                || assignment_descriptor_type(db, env, value_ty, &attr.id).is_some_and(|ty| {
+                    ty.may_be_data_descriptor(db, env) && !matches!(ty, Type::SlotDescriptor(_))
+                })
             {
                 builder.discard_dict_key_assignments_for(self.binding);
                 bound_ty = declared_ty.unwrap_or_else(Type::unknown);
@@ -14318,10 +14362,4 @@ impl<'db, 'ast> AddBinding<'db, 'ast> {
                         .is_some_and(|(l, r)| l == r)
             })
     }
-}
-
-#[derive(Copy, Clone, Debug)]
-enum BoundOrConstraintsNodes<'ast> {
-    Bound(&'ast ast::Expr),
-    Constraints(&'ast [ast::Expr]),
 }
