@@ -19,7 +19,7 @@ use crate::types::{
 use crate::{Db, ProgramEnvironment};
 
 /// Returns whether `class` is a subclass of Django's `Model`.
-pub(in crate::types) fn is_model<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> bool {
+fn is_model<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> bool {
     class
         .iter_mro(db, None)
         .skip(1)
@@ -27,8 +27,8 @@ pub(in crate::types) fn is_model<'db>(db: &'db dyn Db, class: StaticClassLiteral
         .any(|base| base.is_known(db, KnownClass::DjangoModel))
 }
 
-/// Returns whether `class` is a subclass of Django's `ModelForm`.
-pub(in crate::types) fn is_model_form<'db>(
+/// Returns whether `class` uses a nested `Meta` class for configuration.
+pub(in crate::types) fn uses_meta_options<'db>(
     db: &'db dyn Db,
     class: StaticClassLiteral<'db>,
 ) -> bool {
@@ -36,7 +36,16 @@ pub(in crate::types) fn is_model_form<'db>(
         .iter_mro(db, None)
         .skip(1)
         .filter_map(ClassBase::into_class)
-        .any(|base| base.is_known(db, KnownClass::DjangoModelForm))
+        .any(|base| {
+            matches!(
+                base.known(db),
+                Some(
+                    KnownClass::DjangoModel
+                        | KnownClass::DjangoModelForm
+                        | KnownClass::DjangoModelSerializer
+                )
+            )
+        })
 }
 
 /// The type of a Django model field, and metadata extracted from the field construction.
@@ -351,6 +360,9 @@ pub(in crate::types) fn synthesized_member<'db>(
     }
 
     let field = find_field(name.strip_suffix("_id")?)?;
+    if has_explicit_member(db, class, specialization, name) {
+        return None;
+    }
     let field_ty = field.ty.apply_optional_specialization(db, specialization);
     foreign_key_id_type(db, env, model(), field_ty, &field.metadata)
 }
@@ -415,6 +427,21 @@ fn writable_property<'db>(
     ))
 }
 
+/// Explicit declarations take precedence over synthesized primary and foreign key attributes.
+fn has_explicit_member<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+    specialization: Option<Specialization<'db>>,
+    name: &str,
+) -> bool {
+    class
+        .iter_mro(db, specialization)
+        .filter_map(ClassBase::into_class)
+        .filter_map(|base| base.static_class_literal(db))
+        .filter(|base| !base.is_known(db, KnownClass::DjangoModel))
+        .any(|base| !class_member(db, base.body_scope(db), name).is_undefined())
+}
+
 /// Find the field backing a synthesized `id` or `pk` attribute.
 ///
 /// Without an explicit primary key, both `id` and `pk` have type `int`:
@@ -439,15 +466,7 @@ fn primary_key_field<'db>(
     specialization: Option<Specialization<'db>>,
     name: &str,
 ) -> Option<Type<'db>> {
-    // Explicit `id` or `pk` attributes on base classes take precedence over a synthesized
-    // attribute on this model.
-    if class
-        .iter_mro(db, specialization)
-        .filter_map(ClassBase::into_class)
-        .filter_map(|base| base.static_class_literal(db))
-        .filter(|base| !base.is_known(db, KnownClass::DjangoModel))
-        .any(|base| !class_member(db, base.body_scope(db), name).is_undefined())
-    {
+    if has_explicit_member(db, class, specialization, name) {
         return None;
     }
 

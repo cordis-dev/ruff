@@ -6,7 +6,6 @@
 # [tool.uv]
 # exclude-newer = "P7D"
 # require-build-hashes = true
-# preview-features = ["build-dependency-hashes", "missing-exclude-newer-package-lock"]
 # ///
 
 from __future__ import annotations
@@ -34,6 +33,7 @@ types_requiring_crate_prefix = {
     "CmpOp",
     "Comprehension",
     "DictItem",
+    "MappingPatternItem",
     "UnaryOp",
     "BoolOp",
     "Operator",
